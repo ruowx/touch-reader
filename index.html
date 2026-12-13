@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="ar-IQ" dir="rtl">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Touch Reader</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f8fa;color:#10243a;font:1rem/1.6 system-ui,sans-serif}main{max-width:1120px;margin:auto;padding:clamp(16px,4vw,48px)}header,.connection,.actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between;border-bottom:1px solid #dbe5eb;padding-bottom:20px;margin-bottom:24px}h1,h2,p{margin:0}h1{letter-spacing:-.05em;font-size:clamp(30px,5vw,46px)}h2{font-size:1.15rem;margin-bottom:14px}.layout{display:grid;grid-template-columns:minmax(250px,1fr) minmax(0,1.6fr);gap:18px}.panel{background:white;border:1px solid #dbe5eb;border-radius:18px;padding:clamp(16px,3vw,26px)}button,input{font:inherit;border-radius:10px;padding:10px 15px}button{background:#006c65;color:white;border:1px solid #006c65;cursor:pointer;font-weight:700}button.secondary{background:white;color:#006c65}button:disabled{opacity:.48;cursor:default}input{display:block;width:100%;margin:6px 0 12px;border:1px solid #a7bac7;text-align:left}button:focus-visible,input:focus-visible{outline:3px solid #25968c;outline-offset:3px}.hint,.feedback{margin-top:14px;color:#465f73;font-size:.92rem}.connection span{color:#465f73}.connection span[data-live=true]{color:#006c65;font-weight:700}.servos{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.card{text-align:center;background:#f2f6f9;border:1px solid #e0e8ec;border-radius:12px;padding:13px 4px}.card b,.card small{display:block}.arm{height:36px;margin:7px auto 2px;display:grid;place-items:center;color:#596d7d;font-size:26px}.card.up{background:#e5faf4;border-color:#a5d9ce}.card.up .arm{color:#006c65}.feedback{min-height:3em;overflow-wrap:anywhere}@media(max-width:720px){.layout{grid-template-columns:1fr}}
+</style>
+<main>
+<header>
+<h1 dir="ltr">Touch Reader</h1>
+<div class="connection"><button id="connect" type="button">ربط الأردوينو</button><span id="status" role="status">الربط مطلوب</span></div>
+</header>
+<div class="layout">
+<section class="panel">
+<h2>إرسال أمر</h2>
+<form id="command">
+<label for="word">اكتب الكلمة أو العبارة</label>
+<input id="word" dir="ltr" placeholder="HELLO" maxlength="64" autocomplete="off" spellcheck="false" required>
+<div class="actions"><button id="send" type="submit" disabled>إرسال</button><button id="reset" class="secondary" type="button" disabled>تصفير</button></div>
+</form>
+<p id="feedback" class="feedback" role="status"></p>
+<p class="hint">الكلمات الحالية</p>
+<p class="hint" dir="ltr">HELLO, GOOD, HELP, WELCOME, THANK YOU, HOW ARE YOU, PROJECT, WATER, READ, TOUCH</p>
+</section>
+<section class="panel">
+<h2>معاينة أوامر السيرفو</h2>
+<div id="servos" class="servos" dir="ltr"></div>
+<p class="hint">الزوايا المعروضة حسب آخر أمر أكّده الأردوينو.</p>
+</section>
+</div>
+</main>
+<script>
+"use strict";
+const patterns = new Map([
+  ["HELLO", [1, 3, 4]], ["GOOD", [2, 5, 6]], ["HELP", [1, 2, 6]],
+  ["WELCOME", [3, 4, 5]], ["THANK YOU", [1, 4, 6]], ["HOW ARE YOU", [1, 2, 3]],
+  ["PROJECT", [1, 4, 5]], ["WATER", [2, 3, 4]], ["READ", [2, 4, 5]],
+  ["TOUCH", [2, 3, 6]], ["RESET", []]
+]);
+const byId = id => document.getElementById(id);
+const connectButton = byId("connect");
+const status = byId("status");
+const feedback = byId("feedback");
+const input = byId("word");
+const serial = navigator.serial;
+let active = null;
+let opening = false;
+let rescan = false;
+let closing = null;
+let preferredPort = null;
+let pending = null;
+let replyTimer;
+const cards = Array.from({ length: 6 }, (_, index) => {
+  const card = document.createElement("div");
+  card.className = "card";
+  card.innerHTML = '<b>S' + (index + 1) + '</b><div class="arm" aria-hidden="true"></div><small></small>';
+  byId("servos").append(card);
+  return card;
+});
+
+function renderPattern(pattern) {
+  cards.forEach((card, index) => {
+    const up = pattern?.includes(index + 1);
+    card.classList.toggle("up", Boolean(up));
+    card.querySelector(".arm").textContent = up ? "↑" : pattern ? "→" : "–";
+    card.querySelector("small").textContent = up ? "90°" : pattern ? "0°" : "—";
+  });
+}
+
+function updateControls() {
+  connectButton.disabled = !serial || opening || Boolean(active || closing);
+  byId("send").disabled = !active || Boolean(pending);
+  byId("reset").disabled = !active || Boolean(pending);
+}
+
+function setStatus(message, live = false) {
+  status.textContent = message;
+  status.dataset.live = String(live);
+}
+
+function finishCommand() {
+  clearTimeout(replyTimer);
+  pending = null;
+  updateControls();
+}
+
+function handleLine(line) {
+  if (line === "TOUCH READER READY") {
+    renderPattern();
+    return;
+  }
+  if (line === "Word Not Found!" && pending) {
+    feedback.textContent = "الكلمة غير موجودة بكود الأردوينو.";
+    finishCommand();
+    return;
+  }
+  if (!line.startsWith("Executed: ")) return;
+  const word = line.slice("Executed: ".length).trim();
+  renderPattern(patterns.get(word));
+  if (word === pending || !pending) {
+    feedback.textContent = "تم تنفيذ الأمر: " + word;
+    finishCommand();
+  }
+}
+
+async function connectBoard(choosePort = false) {
+  if (closing && !choosePort) await closing;
+  if (!serial || active || opening || closing) return;
+  opening = true;
+  updateControls();
+  let port;
+  let opened = false;
+  try {
+    if (choosePort) {
+      port = await serial.requestPort();
+    } else {
+      const ports = await serial.getPorts();
+      port = preferredPort
+        ? ports.find(candidate => candidate === preferredPort)
+        : ports.length === 1 ? ports[0] : null;
+      if (!port) {
+        setStatus(ports.length ? "اختار منفذ الأردوينو" : "غير متصل");
+        return;
+      }
+    }
+    setStatus("جاري الربط…");
+    await port.open({ baudRate: 9600 });
+    opened = true;
+    const connection = { port, reader: port.readable.getReader() };
+    preferredPort = port;
+    active = connection;
+    setStatus("الأردوينو متصل", true);
+    feedback.textContent = "اكتب كلمة وأرسلها.";
+    renderPattern();
+    connection.done = readBoard(connection);
+  } catch (error) {
+    if (opened) {
+      try { await port.close(); } catch { /* The port may already be closed. */ }
+    }
+    const cancelled = choosePort && error.name === "NotFoundError";
+    setStatus(cancelled ? "الربط مطلوب" : "تعذّر فتح المنفذ");
+    feedback.textContent = cancelled ? "اختار منفذ الأردوينو حتى تربطه." : "تأكد من كيبل البيانات وسدّ Serial Monitor، بعدين جرّب الربط.";
+  } finally {
+    opening = false;
+    updateControls();
+    if (rescan) {
+      rescan = false;
+      queueMicrotask(() => { void connectBoard(); });
+    }
+  }
+}
+
+async function readBoard(connection) {
+  const { port, reader } = connection;
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (active === connection) {
+      const { value, done } = await reader.read();
+      if (done || active !== connection) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      for (const line of lines) handleLine(line.trim());
+      if (buffer.length > 4096) buffer = "";
+    }
+  } catch {
+    if (active === connection) feedback.textContent = "انقطع الاتصال بالأردوينو.";
+  } finally {
+    reader.releaseLock();
+    if (active === connection) {
+      closing = connection.done;
+      active = null;
+      finishCommand();
+      renderPattern();
+      setStatus("غير متصل");
+    }
+    try { await port.close(); } catch { /* The port may already be closed. */ }
+    if (closing === connection.done) {
+      closing = null;
+      updateControls();
+    }
+  }
+}
+
+connectButton.addEventListener("click", () => { void connectBoard(true); });
+
+async function sendCommand(value) {
+  const word = value.trim().replace(/\s+/g, " ").toUpperCase();
+  const connection = active;
+  if (!connection || pending || !word) return;
+  pending = word;
+  updateControls();
+  feedback.textContent = "بانتظار رد الأردوينو…";
+  try {
+    const writer = connection.port.writable.getWriter();
+    try {
+      await writer.write(new TextEncoder().encode(word + "\n"));
+    } finally {
+      writer.releaseLock();
+    }
+    if (active === connection && pending === word) {
+      replyTimer = setTimeout(() => {
+        feedback.textContent = "ما وصل رد من الأردوينو. جرّب الإرسال مرة ثانية.";
+        finishCommand();
+      }, 3500);
+    }
+  } catch {
+    if (active === connection) {
+      feedback.textContent = "تعذّر إرسال الأمر.";
+      finishCommand();
+    }
+  }
+}
+
+byId("command").addEventListener("submit", event => {
+  event.preventDefault();
+  void sendCommand(input.value);
+});
+byId("reset").addEventListener("click", () => void sendCommand("RESET"));
+
+if (serial) {
+  serial.addEventListener("connect", () => {
+    if (opening) rescan = true;
+    else void connectBoard();
+  });
+  serial.addEventListener("disconnect", event => {
+    if (active?.port !== event.target) return;
+    const { reader, done } = active;
+    closing = done;
+    active = null;
+    finishCommand();
+    renderPattern();
+    setStatus("غير متصل");
+    feedback.textContent = "انفصل الأردوينو. شبّك الكيبل حتى يرجع الاتصال.";
+    void reader.cancel().catch(() => {});
+  });
+  void connectBoard();
+} else {
+  setStatus("ربط USB غير متاح هنا");
+  feedback.textContent = "افتح رابط الموقع عبر HTTPS بمتصفح يدعم Web Serial، مثل Chrome على الحاسبة.";
+}
+renderPattern();
+updateControls();
+</script>
+</html>
